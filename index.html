@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Word Finder + OCR + Dictionary (Cropped)</title>
+  <meta name="theme-color" content="#317EFB"/>
+  <style>
+    body { font-family: 'Segoe UI', sans-serif; margin: 0; padding: 1rem; background: #f4f4f4; }
+    header { background: #317EFB; color: white; padding: 1rem; text-align: center; }
+    main { max-width: 600px; margin: 0 auto; background: white; padding: 1rem; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }
+    input, select, button { width: 100%; padding: 0.5rem; margin: 0.5rem 0; font-size: 1rem; }
+    ul#results { list-style: none; padding-left: 0; }
+    ul#results li { padding: 0.3rem 0; border-bottom: 1px solid #ddd; cursor: pointer; }
+    #definitionBox {
+  position: relative; margin-top: 1rem; padding: 1rem; background: #eef; border-radius: 6px; display: none; }
+    .blank-tile { color: green; font-weight: bold; }
+    .extra-tile { color: red; font-weight: bold; }
+  </style>
+</head>
+<body>
+
+  <script>
+    (function(){
+      // Fallback logger that works even if later scripts fail
+      function ensureLogBox(){
+        var log = document.getElementById('log');
+        if(!log){
+          // Create a minimal debug panel at the bottom of <main>
+          var main = document.querySelector('main');
+          if(main){
+            var details = document.createElement('details');
+            var sum = document.createElement('summary');
+            sum.textContent = 'OCR debug log (fallback)';
+            var box = document.createElement('div'); box.id = 'log'; box.style.whiteSpace='pre-wrap'; box.style.fontFamily='ui-monospace,monospace'; box.style.fontSize='.85rem';
+            details.appendChild(sum); details.appendChild(box); main.appendChild(details);
+            log = box;
+          }
+        }
+        return log;
+      }
+      var boot = document.getElementById('bootStatus');
+      function bootMsg(m){ if(boot){ boot.textContent = m; } }
+      var logEl = ensureLogBox();
+      function flog(msg){
+        try{ if(logEl){ logEl.textContent += (typeof msg==='string'? msg : JSON.stringify(msg)) + '\n'; } }catch(e){}
+      }
+      // Wire early global error hooks
+      window.addEventListener('error', function(e){ flog('window.onerror(early): '+ e.message); bootMsg('Error during boot: ' + e.message); });
+      window.addEventListener('unhandledrejection', function(e){ flog('unhandledrejection(early): ' + (e.reason && e.reason.message ? e.reason.message : e.reason)); });
+      flog('Early logger ready');
+      bootMsg('JavaScript started');
+      // Track file input events
+      var fi = document.getElementById('fileInput');
+      if(fi){
+        fi.addEventListener('click', function(){ flog('fileInput: click'); });
+        fi.addEventListener('change', function(ev){ flog('fileInput: change (' + (fi.files && fi.files[0] ? fi.files[0].name : 'no file') + ')'); });
+      } else {
+        flog('fileInput not found');
+      }
+      // Expose fallback logger for later use if main logger not set
+      window.__fallbackLog = flog;
+      window.__bootMsg = bootMsg;
+    })();
+  </script>
+
+  <header>
+    <h1>Word Finder + OCR + Dictionary</h1>
+  </header>
+  <div id="bootStatus" style="background:#fff3cd;color:#664d03;border:1px solid #ffecb5;margin:0 auto 8px;max-width:600px;padding:8px;border-radius:6px;display:block">
+    Booting… (if this stays blank, JS didn't start)
+  </div>
+  <main>
+    <input id="fileInput" type="file" accept="image/*" onchange="loadImage(event)">
+    <canvas id="canvas" style="display:none;"></canvas>
+
+    <p><strong>Full Screenshot Preview:</strong></p>
+    <img id="preview" width="100%" style="margin: 10px 0; display:none;">
+
+    <p><strong>Cropped OCR Area:</strong></p>
+    <img id="croppedPreview" width="100%" style="margin: 10px 0; display:none;">
+
+    <div id="rawOCR"></div>
+    <div id="rackDisplay"></div>
+
+    <input id="manualInput" placeholder="Enter 7 letters (use $ for blank, & is ignored)" maxlength="7">
+    <input id="extraLetter" placeholder="Extra letter(s)" maxlength="7">
+    <select id="position">
+      <option value="any" selected>Extra letter anywhere</option>
+      <option value="start">Extra letter at start</option>
+      <option value="end">Extra letter at end</option>
+      <option value="specific">Extra letter at specific index</option>
+    </select>
+    <input id="specificIndex" type="number" min="1" max="8" placeholder="Letter pos (1–8)">
+    <button onclick="generate()">Find Words</button>
+    <ul id="results"></ul>
+
+    <details>
+      <summary>OCR debug log</summary>
+      <div id="log"></div>
+    </details>
+    
+  </main>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@2.1.1/dist/tesseract.min.js"></script>
+  <script>
+    
+    const logEl = document.getElementById('log');
+    function log(msg){
+      try{
+        const s = (typeof msg === 'string') ? msg : JSON.stringify(msg);
+        logEl.textContent += s + "\n";
+      }catch(e){ logEl.textContent += String(msg) + "\n"; }
+    }
+    // Mirror console to the debug panel without losing original outputs
+    if(!console.__orig){
+      console.__orig = { log: console.log, warn: console.warn, error: console.error };
+      console.log = (...a)=>{ try{ log(a.join(' ')); }catch(e){}; console.__orig.log(...a); };
+      console.warn = (...a)=>{ try{ log('WARN: '+a.join(' ')); }catch(e){}; console.__orig.warn(...a); };
+      console.error = (...a)=>{ try{ log('ERROR: '+a.join(' ')); }catch(e){}; console.__orig.error(...a); };
+      window.addEventListener('error', e => log('window.onerror: '+ e.message));
+      window.addEventListener('unhandledrejection', e => log('unhandledrejection: ' + (e.reason && e.reason.message ? e.reason.message : e.reason)));
+    }
+
+    let wordlist = [];
+    fetch('wordlist.txt')
+      .then(res => res.text())
+      .then(text => {
+        wordlist = text.toUpperCase().split(/\r?\n/).map(w => w.trim()).filter(w => w);
+      });
+
+    const canvas = document.getElementById("canvas");
+    const preview = document.getElementById("preview");
+    const croppedPreview = document.getElementById("croppedPreview");
+    const rawOCR = document.getElementById("rawOCR");
+    const resultsList = document.getElementById("results");
+
+    function loadImage(event) {
+      const file = event.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => { try{ if(window.__bootMsg) window.__bootMsg('Image loaded into preview'); }catch(e){}
+          log(`Loaded image: ${file.name || 'blob'} ${img.width}x${img.height}`);
+          preview.src = reader.result;
+          preview.style.display = "block";
+
+          const cropHeight = 240; log(`Cropping bottom ${cropHeight}px of image height ${img.height}`);
+          canvas.width = img.width;
+          canvas.height = cropHeight;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, img.height - cropHeight, img.width, cropHeight, 0, 0, img.width, cropHeight);
+
+          const cropped = canvas.toDataURL();
+          croppedPreview.src = cropped;
+          croppedPreview.style.display = "block";
+
+          processOCR(cropped);
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    const TESS_OPTS = {
+      logger: m => { log(m); },
+      workerPath: 'https://cdn.jsdelivr.net/npm/tesseract.js@2.1.1/dist/worker.min.js',
+      corePath:   'https://cdn.jsdelivr.net/npm/tesseract.js-core@2.2.0/tesseract-core.wasm.js',
+      langPath:   'https://tessdata.projectnaptha.com/4.0.0_fast'
+    };
+
+    function processOCR(imageData) {
+      const t0 = performance.now();
+      rawOCR.textContent = "Processing OCR...";
+      Tesseract.recognize(imageData, 'eng', TESS_OPTS)
+        .then(({ data: { text } }) => {
+          rawOCR.textContent = `OCR Result: ${text}`;
+          let lettersOnly = text.toUpperCase().replace(/[^A-Z$&]/g, "").replace(/&/g, "");
+          document.getElementById("manualInput").value = lettersOnly.slice(0, 7);
+        })
+        .catch(err => {
+          rawOCR.textContent = `Error: ${err}`;
+        });
+    }
+
+    function getAllValidWords(letters, extraLetter, position, specificIndex) {
+      const results = [];
+      const rack = {};
+      (letters.replace(/\$/g, '') + extraLetter).split('').forEach(c => rack[c] = (rack[c] || 0) + 1);
+      const blanks = (letters.match(/\$/g) || []).length;
+
+      for (const word of wordlist) {
+        if (word.length < 2 || word.length > 8) continue;
+        if (!word.includes(extraLetter)) continue;
+
+        if (position === 'start' && word[0] !== extraLetter) continue;
+        if (position === 'end' && word[word.length - 1] !== extraLetter) continue;
+        if (position === 'specific') {
+          const index = parseInt(specificIndex, 10) - 1;
+          if (isNaN(index) || index < 0 || index >= word.length || word[index] !== extraLetter) continue;
+        }
+
+        const temp = {};
+        let blanksLeft = blanks;
+        let valid = true;
+        let blankPositions = [];
+        let extraPositions = [];
+        for (let i = 0; i < word.length; i++) {
+          const c = word[i];
+          temp[c] = (temp[c] || 0) + 1;
+          if (c === extraLetter) {
+            extraPositions.push(i);
+          }
+          if (!rack[c] || temp[c] > rack[c]) {
+            if (blanksLeft > 0) {
+              blanksLeft--;
+              blankPositions.push(i);
+            } else {
+              valid = false;
+              break;
+            }
+          }
+        }
+        if (valid) results.push({ word, blankPositions, extraPositions });
+      }
+      return results;
+    }
+
+    function highlightTiles(word, blankPositions, extraPositions) {
+      let result = '';
+      for (let i = 0; i < word.length; i++) {
+        if (blankPositions.includes(i)) {
+          result += `<span class="blank-tile">${word[i]}</span>`;
+        } else if (extraPositions.includes(i)) {
+          result += `<span class="extra-tile">${word[i]}</span>`;
+        } else {
+          result += word[i];
+        }
+      }
+      return result;
+    }
+
+    function getScore(word) {
+      const scores = {A:1,B:4,C:4,D:2,E:1,F:4,G:3,H:3,I:1,J:10,K:5,L:2,M:4,N:2,O:1,P:4,Q:10,R:1,S:1,T:1,U:2,V:5,W:4,X:8,Y:3,Z:10};
+      return word.split("").reduce((sum, c) => sum + (scores[c] || 0), 0);
+    }
+
+    function generate() {
+      log('Generate pressed');
+      const rawLetters = document.getElementById("manualInput")
+        .value.toUpperCase()
+        .replace(/[^A-Z$&]/g, "");
+
+      const letters = rawLetters.replace(/&/g, ""); log(`rack raw: ${rawLetters} -> letters: ${letters}`);
+      const extraLetters = document.getElementById("extraLetter")
+        .value.toUpperCase()
+        .replace(/[^A-Z]/g, "");
+      const position = document.getElementById("position").value;
+      const specificIndex = document.getElementById("specificIndex").value;
+
+      if (rawLetters.length !== 7 || extraLetters.length < 1) {
+        alert("Enter exactly 7 base letters (use $ for blanks, & counts toward rack size but is ignored in search) and at least one extra letter.");
+        return;
+      }
+
+      let allResults = new Map(); log(`Searching ${wordlist.length} dictionary words`);
+      for (const extraLetter of extraLetters) {
+        const words = getAllValidWords(letters, extraLetter, position, specificIndex);
+        words.forEach(obj => allResults.set(obj.word, { blankPositions: obj.blankPositions, extraPositions: obj.extraPositions }));
+      }
+
+      const sorted = Array.from(allResults.keys()).sort(
+        (a, b) => getScore(b) - getScore(a) || a.localeCompare(b)
+      );
+      resultsList.innerHTML = "";
+      if (sorted.length === 0) {
+        const s = document.getElementById('status');
+        if (s) s.innerHTML = 'No words found. Quick checks: <ul><li>Position: set to <strong>any</strong> unless you really need start/end/specific.</li><li>Extra letter box must have a letter that appears in valid words.</li><li>Dictionary must be loaded (see count above).</li><li>Rack must be exactly 7 characters (use <code>$</code> for blanks).</li></ul>';
+      } else {
+        const s = document.getElementById('status');
+        if (s) s.textContent = '';
+      }
+      log(`Found ${sorted.length} candidate words`);
+      sorted.forEach(word => {
+        const li = document.createElement("li");
+        const { blankPositions, extraPositions } = allResults.get(word);
+        li.innerHTML = `<strong>${highlightTiles(word, blankPositions, extraPositions)}</strong> (${getScore(word)} pts)`;
+        li.onclick = () => fetchDefinition(word);
+        resultsList.appendChild(li);
+      });
+    }
+
+    function fetchDefinition(word) {
+      const definitionBox = document.getElementById("definitionBox");
+      const definitionContent = document.getElementById("definitionContent");
+      definitionBox.style.display = "block";
+      definitionContent.textContent = "Looking up definition...";
+      fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${word}`)
+        .then(res => res.json())
+        .then(data => {
+          if (Array.isArray(data) && data[0]?.meanings?.length) {
+            let defs = [];
+            data[0].meanings.forEach(m => {
+              m.definitions.forEach(d => defs.push(d.definition));
+            });
+            definitionContent.innerHTML = `<strong>${word}</strong><br>` + defs.slice(0,3).join("<br>");
+          } else {
+            definitionContent.textContent = "No definition found.";
+          }
+        })
+        .catch(() => {
+          definitionContent.textContent = "Error fetching definition.";
+        });
+    }
+
+    document.getElementById("closeDef").onclick = function() {
+      document.getElementById("definitionBox").style.display = "none";
+    };
+            })
+        .catch(() => {
+          definitionBox.textContent = "Error fetching definition.";
+        });
+    }
+  </script>
+
+<div id="definitionBox"><button id="closeDef" style="float:right;background:none;border:none;font-size:1.2rem;cursor:pointer;">✖</button><div id="definitionContent"></div></div>
+<style>
+#definitionBox {
+  position: relative;
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  background: #eef;
+  border-top: 2px solid #317EFB;
+  padding: 1rem;
+  display: none;
+  z-index: 1000;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+</style>
+
+</body>
+</html>
